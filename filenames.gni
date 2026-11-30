@@ -588,6 +588,8 @@ filenames = {
     "shell/browser/ui/draggable_region_debugger.h",
     "shell/browser/ui/electron_menu_model.cc",
     "shell/browser/ui/electron_menu_model.h",
+    "shell/browser/ui/electron_web_modal_dialog_helper.cc",
+    "shell/browser/ui/electron_web_modal_dialog_helper.h",
     "shell/browser/ui/file_dialog.h",
     "shell/browser/ui/inspectable_web_contents.cc",
     "shell/browser/ui/inspectable_web_contents.h",
