@@ -1,0 +1,218 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Tucker <tuckow@amazon.com>
+Date: Fri, 27 Nov 2026 15:57:09 +0000
+Subject: chore: build Chrome's WebAuthn dialog sources without Profile
+
+Electron shows Chrome's security key dialogs (the dialog model, sheet models
+and Views) for the PIN and touch steps, but it has no Profile, no
+ChromeLayoutProvider or ChromeTypographyProvider, no extensions
+SecurityDialogTracker and no Google Password Manager window. This patch
+removes those references from the files Electron compiles:
+
+- AuthenticatorRequestDialogModel no longer looks up the signed-in Google
+  account (GetGpmAccountInfo() returns nullopt) and no longer opens the
+  Google Password Manager window for GPM-only steps.
+- AuthenticatorGpmPinSheetModelBase::GetGpmAccountImage() returns an empty
+  image instead of a Profile avatar.
+- webauthn_ui_helpers::GetProviderIcon() has no Google Password Manager icon.
+- AuthenticatorRequestSheetView reads its width from views::LayoutProvider,
+  whose base class provides the same DISTANCE_MODAL_DIALOG_PREFERRED_WIDTH,
+  and colors the error label with ui::kColorAlertHighSeverity, which is what
+  Chrome's STYLE_RED resolves to. ChromeLayoutProvider::Get() becomes fatal
+  in M162 when the global provider is not a ChromeLayoutProvider.
+- AuthenticatorRequestDialogViewControllerViews no longer registers with
+  SecurityDialogTracker.
+
+It cannot be upstreamed because it is specific to embedders without Profile.
+Copying or subclassing instead would not be smaller: the dialog model is a
+struct that the sheet models and views use directly, GetGpmAccountInfo() is
+not virtual, and the sheet view and view controller are built by Chrome's
+own factory functions. Copying those files (sheet_models.cc alone is 2,134
+lines) would give each roll far more to keep in sync than these few lines.
+After a roll, check that the compiled WebAuthn files still avoid Profile,
+ChromeLayoutProvider and chrome_typography.h.
+
+diff --git a/chrome/browser/ui/views/webauthn/authenticator_request_dialog_view_controller_views.cc b/chrome/browser/ui/views/webauthn/authenticator_request_dialog_view_controller_views.cc
+index 427ded25ec4543b07d552b8b5e04b7e84d6fa700..1fe8a4a9039595adda35937bd55ad7a8dd1f2f03 100644
+--- a/chrome/browser/ui/views/webauthn/authenticator_request_dialog_view_controller_views.cc
++++ b/chrome/browser/ui/views/webauthn/authenticator_request_dialog_view_controller_views.cc
+@@ -8,7 +8,6 @@
+ #include <utility>
+ 
+ #include "base/scoped_observation.h"
+-#include "chrome/browser/ui/views/extensions/security_dialog_tracker.h"
+ #include "chrome/browser/ui/views/webauthn/authenticator_request_dialog_view.h"
+ #include "chrome/browser/ui/views/webauthn/authenticator_request_sheet_view.h"
+ #include "chrome/browser/ui/views/webauthn/sheet_view_factory.h"
+@@ -53,8 +52,6 @@ AuthenticatorRequestDialogViewControllerViews::
+ 
+   widget_ = constrained_window::ShowWebModalDialogViewsOwned(
+       view_, web_contents, views::Widget::InitParams::CLIENT_OWNS_WIDGET);
+-  extensions::SecurityDialogTracker::GetInstance()->AddSecurityDialog(
+-      widget_.get());
+ 
+   observation_.Observe(model_);
+ }
+diff --git a/chrome/browser/ui/views/webauthn/authenticator_request_sheet_view.cc b/chrome/browser/ui/views/webauthn/authenticator_request_sheet_view.cc
+index 308977eb333a96817d83baa2e7943830fa241816..74c9fef07752ec8a295f0973eddcfa19d60463aa 100644
+--- a/chrome/browser/ui/views/webauthn/authenticator_request_sheet_view.cc
++++ b/chrome/browser/ui/views/webauthn/authenticator_request_sheet_view.cc
+@@ -17,8 +17,6 @@
+ #include "build/build_config.h"
+ #include "cc/paint/skottie_wrapper.h"
+ #include "chrome/browser/ui/views/accessibility/non_accessible_image_view.h"
+-#include "chrome/browser/ui/views/chrome_layout_provider.h"
+-#include "chrome/browser/ui/views/chrome_typography.h"
+ #include "chrome/browser/ui/webauthn/authenticator_request_sheet_model.h"
+ #include "third_party/skia/include/core/SkColor.h"
+ #include "ui/accessibility/ax_enums.mojom.h"
+@@ -79,7 +77,7 @@ void AuthenticatorRequestSheetView::ReInitChildViews() {
+     activity_indicator->SetValue(-1 /* infinite animation */);
+     activity_indicator->SetBackgroundColor(SK_ColorTRANSPARENT);
+     activity_indicator->SetPreferredSize(
+-        gfx::Size(ChromeLayoutProvider::Get()->GetDistanceMetric(
++        gfx::Size(views::LayoutProvider::Get()->GetDistanceMetric(
+                       views::DISTANCE_MODAL_DIALOG_PREFERRED_WIDTH),
+                   kActivityIndicatorHeight));
+     activity_indicator->SizeToPreferredSize();
+@@ -135,7 +133,7 @@ AuthenticatorRequestSheetView::CreateIllustrationWithOverlays() {
+   constexpr int kImageHeight = 112;
+   constexpr int kHeaderHeight =
+       kImageHeight + kImageMarginTop + kImageMarginBottom;
+-  const int dialog_width = ChromeLayoutProvider::Get()->GetDistanceMetric(
++  const int dialog_width = views::LayoutProvider::Get()->GetDistanceMetric(
+       views::DISTANCE_MODAL_DIALOG_PREFERRED_WIDTH);
+   const gfx::Size header_size(dialog_width, kHeaderHeight);
+ 
+@@ -273,7 +271,8 @@ AuthenticatorRequestSheetView::CreateContentsBelowIllustration() {
+   std::u16string error = model()->GetError();
+   if (!error.empty()) {
+     auto error_label = std::make_unique<views::Label>(
+-        std::move(error), views::style::CONTEXT_LABEL, STYLE_RED);
++        std::move(error), views::style::CONTEXT_LABEL);
++    error_label->SetEnabledColor(ui::kColorAlertHighSeverity);
+     error_label->SetHorizontalAlignment(gfx::ALIGN_LEFT);
+     error_label->SetMultiLine(true);
+     child_views_.error_label_ =
+diff --git a/chrome/browser/ui/webauthn/sheet_models.cc b/chrome/browser/ui/webauthn/sheet_models.cc
+index f1fe13b92776e28f8cd68f09aba02e1be1a1142a..62f26e8b4ffaded952cc7932a692714fd42801ad 100644
+--- a/chrome/browser/ui/webauthn/sheet_models.cc
++++ b/chrome/browser/ui/webauthn/sheet_models.cc
+@@ -22,7 +22,6 @@
+ #include "base/strings/utf_string_conversions.h"
+ #include "build/build_config.h"
+ #include "chrome/app/vector_icons/vector_icons.h"
+-#include "chrome/browser/profiles/profile_avatar_icon_util.h"
+ #include "chrome/browser/ui/webauthn/user_actions.h"
+ #include "chrome/browser/ui/webauthn/webauthn_ui_helpers.h"
+ #include "chrome/browser/webauthn/authenticator_request_dialog_model.h"
+@@ -1598,18 +1597,7 @@ std::u16string AuthenticatorGpmPinSheetModelBase::GetGpmAccountName() const {
+ }
+ 
+ gfx::Image AuthenticatorGpmPinSheetModelBase::GetGpmAccountImage() const {
+-  std::optional<AccountInfo> account_info = dialog_model()->GetGpmAccountInfo();
+-  if (!account_info) {
+-    return gfx::Image();
+-  }
+-  gfx::Image account_image = account_info->GetAvatarImage().value_or(
+-      ui::ResourceBundle::GetSharedInstance().GetImageNamed(
+-          profiles::GetPlaceholderAvatarIconResourceID()));
+-  constexpr int kAvatarIconSize = 32;
+-  return profiles::GetSizedAvatarIcon(account_image,
+-                                      /*width=*/kAvatarIconSize,
+-                                      /*height=*/kAvatarIconSize,
+-                                      profiles::SHAPE_CIRCLE);
++  return gfx::Image();
+ }
+ 
+ std::u16string AuthenticatorGpmPinSheetModelBase::GetAccessibleDescription()
+diff --git a/chrome/browser/ui/webauthn/webauthn_ui_helpers.cc b/chrome/browser/ui/webauthn/webauthn_ui_helpers.cc
+index 9ee8ac569d648e2ce505e7d739273cc0e5a5875a..099425fdc9531bd26c8c810def0b108cec6ac10c 100644
+--- a/chrome/browser/ui/webauthn/webauthn_ui_helpers.cc
++++ b/chrome/browser/ui/webauthn/webauthn_ui_helpers.cc
+@@ -10,7 +10,6 @@
+ #include "base/check.h"
+ #include "base/strings/strcat.h"
+ #include "chrome/app/vector_icons/vector_icons.h"
+-#include "chrome/browser/ui/passwords/ui_utils.h"
+ #include "components/url_formatter/elide_url.h"
+ #include "components/vector_icons/vector_icons.h"
+ #include "device/fido/public/fido_types.h"
+@@ -41,7 +40,7 @@ const gfx::VectorIcon* GetProviderIcon(
+       return credential.is_apple_passwords ? &kApplePasswordsColorCustomIcon
+                                            : nullptr;
+     case device::AuthenticatorType::kEnclave:
+-      return &GooglePasswordManagerVectorIcon();
++      return nullptr;
+     case device::AuthenticatorType::kWinNative:
+       return &kWindowsHelloColorCustomIcon;
+     case device::AuthenticatorType::kTouchID:
+diff --git a/chrome/browser/webauthn/authenticator_request_dialog_model.cc b/chrome/browser/webauthn/authenticator_request_dialog_model.cc
+index 96e081405ed4200eee74b4b9ec1c364671b27485..075d7e7262e7e08c2a4fb79b0e9605bb65ee54c6 100644
+--- a/chrome/browser/webauthn/authenticator_request_dialog_model.cc
++++ b/chrome/browser/webauthn/authenticator_request_dialog_model.cc
+@@ -15,16 +15,12 @@
+ #include "base/observer_list.h"
+ #include "base/strings/string_number_conversions.h"
+ #include "base/strings/utf_string_conversions.h"
+-#include "chrome/browser/profiles/profile.h"
+-#include "chrome/browser/signin/identity_manager_factory.h"
+ #include "chrome/browser/ui/webauthn/authenticator_request_dialog_view_controller.h"
+-#include "chrome/browser/ui/webauthn/authenticator_request_window.h"
+ #include "chrome/browser/webauthn/authenticator_transport.h"
+ #include "chrome/browser/webauthn/webauthn_pref_names.h"
+ #include "chrome/grit/generated_resources.h"
+ #include "components/device_event_log/device_event_log.h"
+ #include "components/signin/public/identity_manager/account_info.h"
+-#include "components/signin/public/identity_manager/identity_manager.h"
+ #include "components/strings/grit/components_strings.h"
+ #include "content/public/browser/global_routing_id.h"
+ #include "content/public/browser/render_frame_host.h"
+@@ -165,10 +161,6 @@ void AuthenticatorRequestDialogModel::SetStep(Step step) {
+   auto* web_contents = GetWebContentsFromFrameHostId(frame_host_id);
+   if (ui_type != StepUIType::DIALOG) {
+     view_controller_.reset();
+-    if (ui_type == StepUIType::WINDOW &&
+-        previous_ui_type != StepUIType::WINDOW && web_contents) {
+-      ShowAuthenticatorRequestWindow(web_contents, this);
+-    }
+   } else if (previous_ui_type != StepUIType::DIALOG && web_contents) {
+     view_controller_ =
+         AuthenticatorRequestDialogViewController::Create(web_contents, this);
+@@ -198,19 +190,7 @@ bool AuthenticatorRequestDialogModel::should_dialog_be_closed() const {
+ 
+ std::optional<AccountInfo>
+ AuthenticatorRequestDialogModel::GetGpmAccountInfo() {
+-  Profile* profile = GetProfile();
+-  if (!profile) {
+-    return std::nullopt;
+-  }
+-  signin::IdentityManager* identity_manager =
+-      IdentityManagerFactory::GetForProfile(profile->GetOriginalProfile());
+-  if (!identity_manager) {
+-    return std::nullopt;
+-  }
+-  CoreAccountInfo core_account_info =
+-      identity_manager->GetPrimaryAccountInfo(signin::ConsentLevel::kSignin);
+-  CHECK(!core_account_info.IsEmpty());
+-  return identity_manager->FindExtendedAccountInfo(core_account_info);
++  return std::nullopt;
+ }
+ 
+ std::string AuthenticatorRequestDialogModel::GetGpmAccountEmail() {
+@@ -221,15 +201,6 @@ std::string AuthenticatorRequestDialogModel::GetGpmAccountEmail() {
+   return std::string(account_info->GetEmail());
+ }
+ 
+-Profile* AuthenticatorRequestDialogModel::GetProfile() {
+-  content::RenderFrameHost* rfh =
+-      content::RenderFrameHost::FromID(*frame_host_id);
+-  if (!rfh) {
+-    return nullptr;
+-  }
+-  return Profile::FromBrowserContext(rfh->GetBrowserContext());
+-}
+-
+ #define AUTHENTICATOR_REQUEST_EVENT_0(name)        \
+   void AuthenticatorRequestDialogModel::name() {   \
+     const int start_generation = this->generation; \
