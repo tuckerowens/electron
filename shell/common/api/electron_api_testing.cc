@@ -34,12 +34,14 @@
 #include "content/public/browser/storage_partition.h"
 #include "content/public/common/content_switches.h"
 #include "gin/array_buffer.h"
+#include "gin/data_object_builder.h"
 #include "shell/browser/api/electron_api_session.h"
 #include "shell/browser/electron_browser_context.h"
 #include "shell/browser/native_peer.h"
 #include "shell/browser/native_window.h"
 #include "shell/browser/net/network_context_service.h"
 #include "shell/browser/net/network_context_service_factory.h"
+#include "shell/browser/webauthn/electron_authenticator_dialog_controller.h"
 #include "shell/browser/webauthn/electron_authenticator_request_client_delegate.h"
 #include "shell/browser/window_list.h"
 #include "shell/common/callback_util.h"
@@ -614,9 +616,134 @@ void SimulatePowerEvent(gin_helper::ErrorThrower thrower,
     thrower.ThrowTypeError("unknown power event");
 }
 
-void SimulateWebAuthnUvLockedPinSecurityKey(bool enabled) {
+// The key allows 3 wrong PINs unless a second argument says otherwise; Chrome
+// only states the attempts left once 3 or fewer remain.
+void SimulateWebAuthnUvLockedPinSecurityKey(gin::Arguments* args) {
+  bool enabled = false;
+  args->GetNext(&enabled);
+  int pin_retries = 3;
+  args->GetNext(&pin_retries);
   electron::ElectronAuthenticatorRequestClientDelegate::
-      SetSimulateUvLockedPinSecurityKeyForTesting(enabled);
+      SetSimulateUvLockedPinSecurityKeyForTesting(enabled, pin_retries);
+}
+
+void PlugInSimulatedWebAuthnKeyLater(bool later) {
+  electron::ElectronAuthenticatorRequestClientDelegate::
+      SetPlugInSimulatedKeyLaterForTesting(later);
+}
+
+void PlugInSimulatedWebAuthnKey() {
+  electron::ElectronAuthenticatorRequestClientDelegate::
+      PlugInSimulatedKeyForTesting();
+}
+
+int GetWebAuthnTransportEnumerationCount() {
+  return electron::ElectronAuthenticatorRequestClientDelegate::
+      GetTransportEnumerationCountForTesting();
+}
+
+void SimulateWebAuthnUsbKeyBesidePlatformAuthenticator(bool enabled) {
+  electron::ElectronAuthenticatorRequestClientDelegate::
+      SetSimulateUsbKeyBesidePlatformAuthenticatorForTesting(enabled);
+}
+
+v8::Local<v8::Object> WebAuthnSheetToV8(
+    v8::Isolate* isolate,
+    const electron::ElectronAuthenticatorDialogController::SheetForTesting&
+        sheet) {
+  return gin::DataObjectBuilder(isolate)
+      .Set("step", sheet.step)
+      .Set("title", sheet.title)
+      .Set("description", sheet.description)
+      .Set("additionalDescriptions", sheet.additional_descriptions)
+      .Set("error", sheet.error)
+      .Set("otherMechanismButtonLabel", sheet.other_mechanism_button_label)
+      .Set("acceptButtonLabel", sheet.accept_button_label)
+      .Set("cancelButtonLabel", sheet.cancel_button_label)
+      .Build();
+}
+
+// Reads the dialog of the most recent WebAuthn request that shows Chromium's
+// own dialogs: null when none is showing, otherwise the current step, the
+// texts of its sheet and whether the dialog is active.
+v8::Local<v8::Value> GetWebAuthnDialogState(v8::Isolate* isolate) {
+  using Controller = electron::ElectronAuthenticatorDialogController;
+  auto state = Controller::GetStateForTesting();
+  if (!state) {
+    return v8::Null(isolate);
+  }
+  v8::Local<v8::Object> result = WebAuthnSheetToV8(isolate, state->sheet);
+  gin_helper::Dictionary(isolate, result)
+      .Set("dialogActive", state->dialog_active);
+  return result;
+}
+
+// The sheet of every dialog step of the most recent request, in order.
+v8::Local<v8::Value> GetWebAuthnDialogSheetHistory(v8::Isolate* isolate) {
+  auto history = electron::ElectronAuthenticatorDialogController::
+      GetSheetHistoryForTesting();
+  v8::Local<v8::Context> context = isolate->GetCurrentContext();
+  v8::Local<v8::Array> result =
+      v8::Array::New(isolate, static_cast<int>(history.size()));
+  for (size_t i = 0; i < history.size(); ++i) {
+    result
+        ->CreateDataProperty(context, static_cast<uint32_t>(i),
+                             WebAuthnSheetToV8(isolate, history[i]))
+        .Check();
+  }
+  return result;
+}
+
+// Every step the most recent request went through, in order, also once its
+// dialog has closed.
+std::vector<std::string> GetWebAuthnDialogStepHistory() {
+  return electron::ElectronAuthenticatorDialogController::
+      GetStepHistoryForTesting();
+}
+
+// Types |pin| into the PIN sheet and presses "Next".
+void SubmitWebAuthnDialogPin(const std::u16string& pin) {
+  electron::ElectronAuthenticatorDialogController::SubmitPinForTesting(pin);
+}
+
+// Holds back (or stops holding back) each WebAuthn request's transport
+// enumeration until releaseWebAuthnTransportEnumeration().
+void DeferWebAuthnTransportEnumeration(bool defer) {
+  electron::ElectronAuthenticatorRequestClientDelegate::
+      SetDeferTransportEnumerationForTesting(defer);
+}
+
+void ReleaseWebAuthnTransportEnumeration() {
+  electron::ElectronAuthenticatorRequestClientDelegate::
+      ReleaseDeferredTransportEnumerationForTesting();
+}
+
+// The dialog step the most recent WebAuthn request holds until it is
+// enumerated, or "".
+std::string GetWebAuthnDialogPendingStep() {
+  return electron::ElectronAuthenticatorDialogController::
+      GetPendingStepForTesting();
+}
+
+// Whether the most recent WebAuthn request, if still open, has been enumerated.
+bool IsWebAuthnDialogRequestStarted() {
+  return electron::ElectronAuthenticatorDialogController::
+      IsRequestStartedForTesting();
+}
+
+// Presses the WebAuthn dialog's other-mechanism button.
+void PressWebAuthnDialogBack() {
+  electron::ElectronAuthenticatorDialogController::PressBackForTesting();
+}
+
+// Presses the WebAuthn dialog's accept button, such as "Try again".
+void AcceptWebAuthnDialog() {
+  electron::ElectronAuthenticatorDialogController::AcceptForTesting();
+}
+
+// Presses "Cancel" on the WebAuthn dialog.
+void CancelWebAuthnDialog() {
+  electron::ElectronAuthenticatorDialogController::CancelForTesting();
 }
 
 // Fails a V8 API check: setting an internal field on a plain object, which
@@ -657,6 +784,28 @@ void Initialize(v8::Local<v8::Object> exports,
   dict.SetMethod<&SimulatePowerEvent>("simulatePowerEvent");
   dict.SetMethod<&SimulateWebAuthnUvLockedPinSecurityKey>(
       "simulateWebAuthnUvLockedPinSecurityKey");
+  dict.SetMethod<&PlugInSimulatedWebAuthnKeyLater>(
+      "plugInSimulatedWebAuthnKeyLater");
+  dict.SetMethod<&PlugInSimulatedWebAuthnKey>("plugInSimulatedWebAuthnKey");
+  dict.SetMethod<&GetWebAuthnTransportEnumerationCount>(
+      "getWebAuthnTransportEnumerationCount");
+  dict.SetMethod<&SimulateWebAuthnUsbKeyBesidePlatformAuthenticator>(
+      "simulateWebAuthnUsbKeyBesidePlatformAuthenticator");
+  dict.SetMethod<&GetWebAuthnDialogState>("getWebAuthnDialogState");
+  dict.SetMethod<&GetWebAuthnDialogStepHistory>("getWebAuthnDialogStepHistory");
+  dict.SetMethod<&GetWebAuthnDialogSheetHistory>(
+      "getWebAuthnDialogSheetHistory");
+  dict.SetMethod<&SubmitWebAuthnDialogPin>("submitWebAuthnDialogPin");
+  dict.SetMethod<&DeferWebAuthnTransportEnumeration>(
+      "deferWebAuthnTransportEnumeration");
+  dict.SetMethod<&ReleaseWebAuthnTransportEnumeration>(
+      "releaseWebAuthnTransportEnumeration");
+  dict.SetMethod<&GetWebAuthnDialogPendingStep>("getWebAuthnDialogPendingStep");
+  dict.SetMethod<&IsWebAuthnDialogRequestStarted>(
+      "isWebAuthnDialogRequestStarted");
+  dict.SetMethod<&PressWebAuthnDialogBack>("pressWebAuthnDialogBack");
+  dict.SetMethod<&AcceptWebAuthnDialog>("acceptWebAuthnDialog");
+  dict.SetMethod<&CancelWebAuthnDialog>("cancelWebAuthnDialog");
   dict.SetMethod<&HoldRepeatingCallbackForTesting>(
       "holdRepeatingCallbackForTesting");
   dict.SetMethod<&CopyHeldRepeatingCallbackForTesting>(

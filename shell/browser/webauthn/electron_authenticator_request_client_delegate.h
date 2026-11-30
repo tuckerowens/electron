@@ -6,6 +6,7 @@
 #define ELECTRON_SHELL_BROWSER_WEBAUTHN_ELECTRON_AUTHENTICATOR_REQUEST_CLIENT_DELEGATE_H_
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -27,6 +28,8 @@ class Arguments;
 }
 
 namespace electron {
+
+class ElectronAuthenticatorDialogController;
 
 class ElectronAuthenticatorRequestClientDelegate
     : public content::AuthenticatorRequestClientDelegate {
@@ -53,11 +56,30 @@ class ElectronAuthenticatorRequestClientDelegate
   // user verification is locked and which has a PIN set, so that Chromium
   // falls back to asking for the PIN. DevTools' virtual authenticators cannot
   // be given a PIN; specs reach this through the testing binding instead.
-  static void SetSimulateUvLockedPinSecurityKeyForTesting(bool enabled);
+  // |pin_retries| is the number of wrong PINs the key allows before it locks.
+  static void SetSimulateUvLockedPinSecurityKeyForTesting(bool enabled,
+                                                          int pin_retries);
+  // Makes that key a USB key, found next to a platform authenticator that never
+  // answers, like a security key plugged in while Touch ID waits.
+  static void SetSimulateUsbKeyBesidePlatformAuthenticatorForTesting(
+      bool enabled);
+  // With |later|, the simulated key is found only on
+  // PlugInSimulatedKeyForTesting(), after the request was enumerated.
+  static void SetPlugInSimulatedKeyLaterForTesting(bool later);
+  static void PlugInSimulatedKeyForTesting();
+  // How many requests have been enumerated so far, in this process.
+  static int GetTransportEnumerationCountForTesting();
+  // While |defer| is true, a request's transport enumeration is held back
+  // until ReleaseDeferredTransportEnumerationForTesting(), so that specs can
+  // make a key ask for its PIN before the request's transports are known.
+  static void SetDeferTransportEnumerationForTesting(bool defer);
+  static void ReleaseDeferredTransportEnumerationForTesting();
 #endif
 
   // content::AuthenticatorRequestClientDelegate:
   void SetRelyingPartyId(const std::string& rp_id) override;
+  void SetUIPresentation(UIPresentation ui_presentation) override;
+  bool DoesBlockRequestOnFailure(InterestingFailureReason reason) override;
   void StartObserving(device::FidoRequestHandlerBase* request_handler) override;
   void StopObserving(device::FidoRequestHandlerBase* request_handler) override;
   void RegisterActionCallbacks(
@@ -82,9 +104,11 @@ class ElectronAuthenticatorRequestClientDelegate
       const device::FidoAuthenticator& authenticator) override;
   void OnTransportAvailabilityEnumerated(
       device::FidoRequestHandlerBase::TransportAvailabilityInfo data) override;
+  bool SupportsPIN() const override;
   void CollectPIN(
       CollectPINOptions options,
       base::OnceCallback<void(std::u16string)> provide_pin_cb) override;
+  void FinishCollectToken() override;
   std::vector<std::unique_ptr<device::FidoDiscoveryBase>>
   CreatePlatformDiscoveries() override;
 
@@ -97,6 +121,11 @@ class ElectronAuthenticatorRequestClientDelegate
   void OnAccountSelected(gin::Arguments* args);
   void CancelPendingAccountSelection();
   void CancelRequest();
+  void StartOver();
+  void HandleTransportAvailability(
+      device::FidoRequestHandlerBase::TransportAvailabilityInfo data);
+  bool UsesBuiltInDialog() const;
+  ElectronAuthenticatorDialogController* GetDialogController();
   void MaybeEmitSelectAuthenticatorEvent();
   void DispatchDefaultAuthenticator();
   void OnAuthenticatorSelected(gin::Arguments* args);
@@ -107,7 +136,9 @@ class ElectronAuthenticatorRequestClientDelegate
   // the request half in either mode.
   const bool use_built_in_dialog_;
   std::string relying_party_id_;
+  UIPresentation ui_presentation_ = UIPresentation::kModal;
   base::OnceClosure cancel_callback_;
+  base::RepeatingClosure start_over_callback_;
   device::FidoRequestHandlerBase::RequestCallback request_callback_;
 
   base::ScopedObservation<device::FidoRequestHandlerBase,
@@ -118,8 +149,17 @@ class ElectronAuthenticatorRequestClientDelegate
   base::OnceCallback<void(device::AuthenticatorGetAssertionResponse)>
       select_account_callback_;
 
+  // Chrome's WebAuthn dialog for this request, when the session enables it.
+  std::unique_ptr<ElectronAuthenticatorDialogController> dialog_controller_;
+
   std::vector<PendingAuthenticator> pending_authenticators_;
   bool controls_dispatch_ = false;
+  bool has_platform_authenticator_ = false;
+  bool has_usb_key_ = false;
+#if DCHECK_IS_ON()
+  std::optional<device::FidoRequestHandlerBase::TransportAvailabilityInfo>
+      deferred_transport_availability_;
+#endif
 
   base::WeakPtrFactory<ElectronAuthenticatorRequestClientDelegate>
       weak_factory_{this};

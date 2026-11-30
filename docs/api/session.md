@@ -1744,6 +1744,58 @@ Returns `Promise<void>` - resolves when the dictionary cache has been cleared, b
 
 Returns `Promise<void>` - resolves when the dictionary cache has been cleared for the specified isolation key, both in memory and on disk.
 
+#### `ses.setWebAuthnSecurityKeyUIEnabled(enabled)`
+
+<!--
+```YAML history
+added:
+  - pr-url: https://github.com/electron/electron/pull/00000
+```
+-->
+
+* `enabled` boolean - Default is `false`.
+
+Sets whether Chromium's own dialogs are shown for WebAuthn requests that use a
+USB security key. When enabled, the dialog first asks the user to insert and
+touch their security key. A security key that needs its PIN makes the dialog
+ask for it ("PIN required"), and the dialog then asks the user to touch the key
+again ("Use your security key with example.com"). A wrong PIN asks again, and
+shows how many attempts are left once few remain. Cancelling one of these
+sheets rejects the request with a `NotAllowedError`.
+
+When a platform authenticator is also available (Touch ID or platform passkeys,
+see [`app.configureWebAuthn`](app.md#appconfigurewebauthnoptions-macos)), the
+dialog leaves the prompt to macOS and skips the insert step until a security key
+is plugged in. Once one is, the insert, PIN and touch sheets show beside the
+macOS prompt, also for requests that key cannot serve, since that is only known
+once the key is touched. A security key that stays plugged in therefore always
+brings up the insert sheet beside Touch ID, and cancelling that sheet cancels
+the whole request.
+
+When the request fails in a way the user can act on, the dialog explains it
+instead of the request rejecting at once: the key locked its PIN after too many
+wrong attempts, the request timed out, the key is not registered with the site
+or is already registered, the key lacks a capability the site asked for, or the
+key's storage is full.
+"Try again", where shown, starts the request over. "Close" on one of these
+error sheets rejects the request with the error the failure would have
+produced. A request that has not shown any sheet, such as one left to the macOS
+prompt, rejects at once when it fails, as it does with the dialog turned off.
+
+The dialog has no account chooser. When a security key holds several
+passkeys for the site, the dialog stays on its current sheet while the
+[`select-webauthn-account`](#event-select-webauthn-account) event runs, so an
+app that shows its own chooser should expect the dialog behind it.
+
+When disabled, requests that need a security key PIN are rejected. Turning the
+dialogs on lets requests that prefer user verification use the key's PIN, which
+they do not do otherwise. Only one WebAuthn request can be active in a
+`WebContents` at a time while the dialogs are enabled; a second request rejects.
+
+The setting applies to requests that start after the call; a request already
+running keeps the mode it started with. It has no effect on Windows, including
+the one-request limit.
+
 #### `ses.setSpellCheckerEnabled(enable)`
 
 * `enable` boolean

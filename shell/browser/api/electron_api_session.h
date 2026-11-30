@@ -165,6 +165,7 @@ class Session final : public gin::Wrappable<Session>,
   base::CallbackListSubscription AddAIHandlerChangedCallback(
       base::RepeatingClosure callback);
   void Preconnect(const gin_helper::Dictionary& options, gin::Arguments* args);
+  void SetWebAuthnSecurityKeyUIEnabled(bool enabled);
   v8::Local<v8::Promise> CloseAllConnections();
   v8::Local<v8::Value> GetPath(v8::Isolate* isolate);
   void SetCodeCachePath(gin::Arguments* args);

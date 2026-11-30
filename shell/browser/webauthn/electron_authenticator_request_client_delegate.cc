@@ -13,7 +13,9 @@
 #include "base/containers/span.h"
 #include "base/functional/bind.h"
 #include "base/location.h"
+#include "base/no_destructor.h"
 #include "base/task/sequenced_task_runner.h"
+#include "components/constrained_window/constrained_window_views.h"
 #include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/web_contents.h"
 #include "content/public/browser/web_contents_user_data.h"
@@ -28,6 +30,8 @@
 #include "shell/browser/api/electron_api_session.h"
 #include "shell/browser/electron_browser_context.h"
 #include "shell/browser/javascript_environment.h"
+#include "shell/browser/ui/electron_web_modal_dialog_helper.h"
+#include "shell/browser/webauthn/electron_authenticator_dialog_controller.h"
 #include "shell/common/gin_converters/callback_converter.h"
 #include "shell/common/gin_converters/frame_converter.h"
 #include "shell/common/gin_helper/dictionary.h"
@@ -87,29 +91,51 @@ bool IsSameOriginWithAncestors(content::RenderFrameHost* frame) {
 
 #if DCHECK_IS_ON()
 bool g_simulate_uv_locked_pin_security_key = false;
+bool g_defer_transport_enumeration = false;
+base::WeakPtr<ElectronAuthenticatorRequestClientDelegate>&
+DeferredEnumerationDelegate() {
+  static base::NoDestructor<
+      base::WeakPtr<ElectronAuthenticatorRequestClientDelegate>>
+      delegate;
+  return *delegate;
+}
+int g_simulated_pin_retries = 3;
+bool g_simulate_usb_key_beside_platform_authenticator = false;
+bool g_plug_in_simulated_key_later = false;
+int g_transport_enumerations = 0;
 
 // Yields one virtual CTAP 2.1 security key in the state reported in
 // https://github.com/electron/electron/issues/54317: built-in user verification
 // is configured but has no retries left and a PIN is set, so Chromium reads
 // the retry counts and then falls back to collecting the PIN.
+class UvLockedPinSecurityKeyDiscovery;
+base::WeakPtr<UvLockedPinSecurityKeyDiscovery>& WaitingKeyDiscovery() {
+  static base::NoDestructor<base::WeakPtr<UvLockedPinSecurityKeyDiscovery>>
+      discovery;
+  return *discovery;
+}
+
 class UvLockedPinSecurityKeyDiscovery final
     : public device::FidoDeviceDiscovery {
  public:
   UvLockedPinSecurityKeyDiscovery()
       : device::FidoDeviceDiscovery(device::FidoTransportProtocol::kInternal) {}
 
- private:
-  void StartInternal() override {
+  void AddKeys() {
+    const bool usb = g_simulate_usb_key_beside_platform_authenticator;
     auto state = base::MakeRefCounted<device::VirtualFidoDevice::State>();
-    state->transport = device::FidoTransportProtocol::kInternal;
+    state->transport =
+        usb ? device::FidoTransportProtocol::kUsbHumanInterfaceDevice
+            : device::FidoTransportProtocol::kInternal;
     state->fingerprints_enrolled = true;
     state->uv_retries = 0;
     state->pin = "123456";
+    state->pin_retries = g_simulated_pin_retries;
 
     device::VirtualCtap2Device::Config config;
     config.ctap2_versions = {std::begin(device::kCtap2Versions2_1),
                              std::end(device::kCtap2Versions2_1)};
-    config.is_platform_authenticator = true;
+    config.is_platform_authenticator = !usb;
     config.internal_uv_support = true;
     config.pin_support = true;
     config.pin_uv_auth_token_support = true;
@@ -120,6 +146,32 @@ class UvLockedPinSecurityKeyDiscovery final
     AddAuthenticator(std::make_unique<device::VirtualFidoDeviceAuthenticator>(
         std::make_unique<device::VirtualCtap2Device>(std::move(state),
                                                      config)));
+    if (usb) {
+      // A platform authenticator, like Touch ID, whose prompt the user never
+      // answers.
+      auto platform_state =
+          base::MakeRefCounted<device::VirtualFidoDevice::State>();
+      platform_state->transport = device::FidoTransportProtocol::kInternal;
+      platform_state->fingerprints_enrolled = true;
+      platform_state->simulate_press_callback =
+          base::BindRepeating([](device::VirtualFidoDevice*) { return false; });
+      device::VirtualCtap2Device::Config platform_config;
+      platform_config.is_platform_authenticator = true;
+      platform_config.internal_uv_support = true;
+      AddAuthenticator(std::make_unique<device::VirtualFidoDeviceAuthenticator>(
+          std::make_unique<device::VirtualCtap2Device>(
+              std::move(platform_state), platform_config)));
+    }
+  }
+
+ private:
+  void StartInternal() override {
+    if (g_plug_in_simulated_key_later) {
+      // Starts empty, like a discovery before the key is plugged in.
+      WaitingKeyDiscovery() = weak_factory_.GetWeakPtr();
+    } else {
+      AddKeys();
+    }
     base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
         FROM_HERE,
         base::BindOnce(&UvLockedPinSecurityKeyDiscovery::NotifyDiscoveryStarted,
@@ -156,8 +208,54 @@ WEB_CONTENTS_USER_DATA_KEY_IMPL(ActiveRequestHolder);
 #if DCHECK_IS_ON()
 // static
 void ElectronAuthenticatorRequestClientDelegate::
-    SetSimulateUvLockedPinSecurityKeyForTesting(bool enabled) {
+    SetSimulateUvLockedPinSecurityKeyForTesting(bool enabled, int pin_retries) {
   g_simulate_uv_locked_pin_security_key = enabled;
+  g_simulated_pin_retries = pin_retries;
+}
+
+// static
+void ElectronAuthenticatorRequestClientDelegate::
+    SetSimulateUsbKeyBesidePlatformAuthenticatorForTesting(bool enabled) {
+  g_simulate_usb_key_beside_platform_authenticator = enabled;
+}
+
+// static
+void ElectronAuthenticatorRequestClientDelegate::
+    SetPlugInSimulatedKeyLaterForTesting(bool later) {
+  g_plug_in_simulated_key_later = later;
+}
+
+// static
+void ElectronAuthenticatorRequestClientDelegate::
+    PlugInSimulatedKeyForTesting() {
+  if (auto discovery = WaitingKeyDiscovery()) {
+    WaitingKeyDiscovery() = nullptr;
+    discovery->AddKeys();
+  }
+}
+
+// static
+int ElectronAuthenticatorRequestClientDelegate::
+    GetTransportEnumerationCountForTesting() {
+  return g_transport_enumerations;
+}
+
+// static
+void ElectronAuthenticatorRequestClientDelegate::
+    SetDeferTransportEnumerationForTesting(bool defer) {
+  g_defer_transport_enumeration = defer;
+}
+
+// static
+void ElectronAuthenticatorRequestClientDelegate::
+    ReleaseDeferredTransportEnumerationForTesting() {
+  auto delegate = DeferredEnumerationDelegate();
+  if (!delegate || !delegate->deferred_transport_availability_) {
+    return;
+  }
+  auto data = std::move(*delegate->deferred_transport_availability_);
+  delegate->deferred_transport_availability_.reset();
+  delegate->HandleTransportAvailability(std::move(data));
 }
 #endif
 
@@ -173,7 +271,17 @@ ElectronAuthenticatorRequestClientDelegate::
                                ->webauthn_security_key_ui_enabled()) {}
 
 ElectronAuthenticatorRequestClientDelegate::
-    ~ElectronAuthenticatorRequestClientDelegate() = default;
+    ~ElectronAuthenticatorRequestClientDelegate() {
+  // Like ChromeAuthenticatorRequestDelegate, which signals the end of the
+  // request from its destructor, since //content signals it by destroying the
+  // delegate. Deleting later lets the stack of whichever observer triggered
+  // the destruction unwind first.
+  if (dialog_controller_) {
+    dialog_controller_->model()->OnRequestComplete();
+    base::SequencedTaskRunner::GetCurrentDefault()->DeleteSoon(
+        FROM_HERE, std::move(dialog_controller_));
+  }
+}
 
 // static
 std::unique_ptr<ElectronAuthenticatorRequestClientDelegate>
@@ -207,6 +315,118 @@ void ElectronAuthenticatorRequestClientDelegate::SetRelyingPartyId(
   relying_party_id_ = rp_id;
 }
 
+void ElectronAuthenticatorRequestClientDelegate::SetUIPresentation(
+    UIPresentation ui_presentation) {
+  ui_presentation_ = ui_presentation;
+}
+
+// Mirrors ChromeAuthenticatorRequestDelegate::DoesBlockRequestOnFailure() for
+// the failures the security key dialog has sheets for. Chrome also blocks on
+// Windows, hybrid, no-passkeys and Google Password Manager failures, and on
+// kUserConsentDenied, for which it shows kErrorInternalUnrecognized ("Something
+// went wrong") even for a security key that refuses the operation. Electron
+// has no sheets for those yet, so they end the request at once as they do
+// without the dialog.
+bool ElectronAuthenticatorRequestClientDelegate::DoesBlockRequestOnFailure(
+    InterestingFailureReason reason) {
+  auto* controller = GetDialogController();
+  // A failure before the dialog has started has no sheet to show yet, and the
+  // enumeration that would start it may never come once content stops the
+  // discoveries. A request that never showed a sheet, such as one left to the
+  // platform authenticator's prompt, would otherwise first show the dialog
+  // as an error. Chrome shows its mechanism list or an error sheet in both
+  // cases; without either, end the request as without the dialog.
+  if (!controller || !controller->started() ||
+      controller->model()->step() ==
+          AuthenticatorRequestDialogModel::Step::kNotStarted) {
+    return false;
+  }
+
+  switch (reason) {
+    case InterestingFailureReason::kTimeout:
+      controller->OnRequestTimeout();
+      break;
+    case InterestingFailureReason::kKeyNotRegistered:
+      controller->OnActivatedKeyNotRegistered();
+      break;
+    case InterestingFailureReason::kKeyAlreadyRegistered:
+      controller->OnActivatedKeyAlreadyRegistered();
+      break;
+    case InterestingFailureReason::kSoftPINBlock:
+      controller->OnSoftPINBlock();
+      break;
+    case InterestingFailureReason::kHardPINBlock:
+      controller->OnHardPINBlock();
+      break;
+    case InterestingFailureReason::kAuthenticatorRemovedDuringPINEntry:
+      controller->OnAuthenticatorRemovedDuringPINEntry();
+      break;
+    case InterestingFailureReason::kAuthenticatorMissingResidentKeys:
+      controller->OnAuthenticatorMissingResidentKeys();
+      break;
+    case InterestingFailureReason::kAuthenticatorMissingUserVerification:
+      controller->OnAuthenticatorMissingUserVerification();
+      break;
+    case InterestingFailureReason::kAuthenticatorMissingLargeBlob:
+      controller->OnAuthenticatorMissingLargeBlob();
+      break;
+    case InterestingFailureReason::kNoCommonAlgorithms:
+      controller->OnNoCommonAlgorithms();
+      break;
+    case InterestingFailureReason::kStorageFull:
+      controller->OnAuthenticatorStorageFull();
+      break;
+    case InterestingFailureReason::kUserConsentDenied:
+    case InterestingFailureReason::kWinUserCancelled:
+    case InterestingFailureReason::kHybridTransportError:
+    case InterestingFailureReason::kNoPasskeys:
+    case InterestingFailureReason::kEnclaveError:
+    case InterestingFailureReason::kEnclaveCancel:
+      return false;
+  }
+  return true;
+}
+
+bool ElectronAuthenticatorRequestClientDelegate::UsesBuiltInDialog() const {
+  return use_built_in_dialog_ && ui_presentation_ == UIPresentation::kModal;
+}
+
+ElectronAuthenticatorDialogController*
+ElectronAuthenticatorRequestClientDelegate::GetDialogController() {
+  if (dialog_controller_) {
+    return dialog_controller_.get();
+  }
+  if (!UsesBuiltInDialog()) {
+    return nullptr;
+  }
+  auto* rfh = content::RenderFrameHost::FromID(render_frame_host_id_);
+  // The dialog attaches to the outermost WebContents, as Chrome's does.
+  ElectronWebModalDialogHelper::CreateForWebContents(
+      constrained_window::GetTopLevelWebContents(
+          content::WebContents::FromRenderFrameHost(rfh)));
+  dialog_controller_ = std::make_unique<ElectronAuthenticatorDialogController>(
+      base::MakeRefCounted<AuthenticatorRequestDialogModel>(rfh),
+      render_frame_host_id_,
+      base::BindRepeating(
+          &ElectronAuthenticatorRequestClientDelegate::CancelRequest,
+          weak_factory_.GetWeakPtr()),
+      base::BindRepeating(
+          &ElectronAuthenticatorRequestClientDelegate::StartOver,
+          weak_factory_.GetWeakPtr()));
+  dialog_controller_->SetRelyingPartyId(relying_party_id_);
+  return dialog_controller_.get();
+}
+
+void ElectronAuthenticatorRequestClientDelegate::StartOver() {
+  // The restarted request finds its authenticators again, and a key unplugged
+  // in between should not count.
+  has_platform_authenticator_ = false;
+  has_usb_key_ = false;
+  if (start_over_callback_) {
+    start_over_callback_.Run();
+  }
+}
+
 void ElectronAuthenticatorRequestClientDelegate::StartObserving(
     device::FidoRequestHandlerBase* request_handler) {
   request_handler_observation_.Observe(request_handler);
@@ -230,6 +450,7 @@ void ElectronAuthenticatorRequestClientDelegate::RegisterActionCallbacks(
         void(device::FidoRequestHandlerBase::BlePermissionCallback)>
         request_ble_permission_callback) {
   cancel_callback_ = std::move(cancel_callback);
+  start_over_callback_ = std::move(start_over_callback);
   request_callback_ = std::move(request_callback);
 }
 
@@ -389,6 +610,16 @@ bool ElectronAuthenticatorRequestClientDelegate::
 
 void ElectronAuthenticatorRequestClientDelegate::FidoAuthenticatorAdded(
     const device::FidoAuthenticator& authenticator) {
+  if (authenticator.AuthenticatorTransport() ==
+      device::FidoTransportProtocol::kInternal) {
+    has_platform_authenticator_ = true;
+  } else if (authenticator.AuthenticatorTransport() ==
+             device::FidoTransportProtocol::kUsbHumanInterfaceDevice) {
+    has_usb_key_ = true;
+    if (dialog_controller_) {
+      dialog_controller_->OnUsbKeyAdded();
+    }
+  }
   if (!controls_dispatch_)
     return;
 
@@ -411,6 +642,23 @@ void ElectronAuthenticatorRequestClientDelegate::FidoAuthenticatorAdded(
 void ElectronAuthenticatorRequestClientDelegate::
     OnTransportAvailabilityEnumerated(
         device::FidoRequestHandlerBase::TransportAvailabilityInfo data) {
+#if DCHECK_IS_ON()
+  ++g_transport_enumerations;
+  if (g_defer_transport_enumeration) {
+    deferred_transport_availability_ = std::move(data);
+    DeferredEnumerationDelegate() = weak_factory_.GetWeakPtr();
+    return;
+  }
+#endif
+  HandleTransportAvailability(std::move(data));
+}
+
+void ElectronAuthenticatorRequestClientDelegate::HandleTransportAvailability(
+    device::FidoRequestHandlerBase::TransportAvailabilityInfo data) {
+  if (auto* controller = GetDialogController()) {
+    controller->UpdateModelForTransportAvailability(data);
+    controller->StartFlow(data, has_platform_authenticator_, has_usb_key_);
+  }
   if (!controls_dispatch_ || pending_authenticators_.empty())
     return;
   MaybeEmitSelectAuthenticatorEvent();
@@ -536,10 +784,15 @@ void ElectronAuthenticatorRequestClientDelegate::OnAuthenticatorSelected(
 void ElectronAuthenticatorRequestClientDelegate::CollectPIN(
     CollectPINOptions options,
     base::OnceCallback<void(std::u16string)> provide_pin_cb) {
-  // SupportsPIN() is false, so Chromium never plans to use a PIN, but it still
-  // ends up here when a security key's built-in user verification is locked or
-  // gets blocked mid-request and the key has a PIN to fall back to. There is no
-  // PIN prompt, so fail the request rather than hit the default NOTREACHED().
+  if (auto* controller = GetDialogController()) {
+    controller->CollectPIN(std::move(options), std::move(provide_pin_cb));
+    return;
+  }
+  // Without the built-in dialog SupportsPIN() is false, so Chromium never
+  // plans to use a PIN, but it still ends up here when a security key's
+  // built-in user verification is locked or gets blocked mid-request and the
+  // key has a PIN to fall back to. There is no PIN prompt, so fail the request
+  // rather than hit the default NOTREACHED().
   if (auto* rfh = content::RenderFrameHost::FromID(render_frame_host_id_)) {
     rfh->AddMessageToConsole(
         blink::mojom::ConsoleMessageLevel::kWarning,
@@ -554,6 +807,16 @@ void ElectronAuthenticatorRequestClientDelegate::CollectPIN(
       FROM_HERE,
       base::BindOnce(&ElectronAuthenticatorRequestClientDelegate::CancelRequest,
                      weak_factory_.GetWeakPtr()));
+}
+
+bool ElectronAuthenticatorRequestClientDelegate::SupportsPIN() const {
+  return UsesBuiltInDialog();
+}
+
+void ElectronAuthenticatorRequestClientDelegate::FinishCollectToken() {
+  if (dialog_controller_) {
+    dialog_controller_->FinishCollectToken();
+  }
 }
 
 std::vector<std::unique_ptr<device::FidoDiscoveryBase>>

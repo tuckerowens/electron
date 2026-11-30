@@ -1495,6 +1495,10 @@ void Session::Preconnect(const gin_helper::Dictionary& options,
                      url, num_sockets_to_preconnect));
 }
 
+void Session::SetWebAuthnSecurityKeyUIEnabled(bool enabled) {
+  browser_context_->set_webauthn_security_key_ui_enabled(enabled);
+}
+
 v8::Local<v8::Promise> Session::CloseAllConnections() {
   gin_helper::Promise<void> promise(isolate_);
   auto handle = promise.GetHandle();
@@ -1935,6 +1939,8 @@ void Session::FillObjectTemplate(v8::Isolate* isolate,
                    &Session::SetSpellCheckerEnabled>("spellCheckerEnabled")
 #endif
       .SetMethod<&Session::Preconnect>("preconnect")
+      .SetMethod<&Session::SetWebAuthnSecurityKeyUIEnabled>(
+          "setWebAuthnSecurityKeyUIEnabled")
       .SetMethod<&Session::CloseAllConnections>("closeAllConnections")
       .SetMethod<&Session::GetPath>("getStoragePath")
       .SetMethod<&Session::SetCodeCachePath>("setCodeCachePath")
