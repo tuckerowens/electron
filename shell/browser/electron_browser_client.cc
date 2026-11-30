@@ -2451,8 +2451,7 @@ ElectronBrowserClient::GetWebAuthenticationDelegate() {
 std::unique_ptr<content::AuthenticatorRequestClientDelegate>
 ElectronBrowserClient::GetWebAuthenticationRequestDelegate(
     content::RenderFrameHost* render_frame_host) {
-  return std::make_unique<ElectronAuthenticatorRequestClientDelegate>(
-      render_frame_host);
+  return ElectronAuthenticatorRequestClientDelegate::Create(render_frame_host);
 }
 #endif
 

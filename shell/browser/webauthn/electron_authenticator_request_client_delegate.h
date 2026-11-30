@@ -35,6 +35,13 @@ class ElectronAuthenticatorRequestClientDelegate
       content::RenderFrameHost* render_frame_host);
   ~ElectronAuthenticatorRequestClientDelegate() override;
 
+  // Like Chrome's AuthenticatorRequestScheduler::CreateRequestDelegate(),
+  // returns nullptr when the WebContents already has an active request, since
+  // the built-in dialog is tab-modal. Only applies when the session enables
+  // that dialog.
+  static std::unique_ptr<ElectronAuthenticatorRequestClientDelegate> Create(
+      content::RenderFrameHost* render_frame_host);
+
   // disable copy
   ElectronAuthenticatorRequestClientDelegate(
       const ElectronAuthenticatorRequestClientDelegate&) = delete;
@@ -95,6 +102,10 @@ class ElectronAuthenticatorRequestClientDelegate
   void OnAuthenticatorSelected(gin::Arguments* args);
 
   const content::GlobalRenderFrameHostId render_frame_host_id_;
+  // Whether the session showed Chromium's dialogs when the request started.
+  // Read once, so that turning the setting on or off mid-request cannot leave
+  // the request half in either mode.
+  const bool use_built_in_dialog_;
   std::string relying_party_id_;
   base::OnceClosure cancel_callback_;
   device::FidoRequestHandlerBase::RequestCallback request_callback_;

@@ -164,6 +164,13 @@ class ElectronBrowserContext : public content::BrowserContext {
   void SetDisplayMediaRequestHandler(DisplayMediaRequestHandler handler,
                                      bool use_system_picker);
 
+  bool webauthn_security_key_ui_enabled() const {
+    return webauthn_security_key_ui_enabled_;
+  }
+  void set_webauthn_security_key_ui_enabled(bool enabled) {
+    webauthn_security_key_ui_enabled_ = enabled;
+  }
+
   ~ElectronBrowserContext() override;
 
   // Grants |origin| access to |device|.
@@ -244,6 +251,7 @@ class ElectronBrowserContext : public content::BrowserContext {
 
   DisplayMediaRequestHandler display_media_request_handler_;
   bool use_system_picker_ = false;
+  bool webauthn_security_key_ui_enabled_ = false;
 
   // In-memory cache that holds objects that have been granted permissions.
   DevicePermissionMap granted_devices_;

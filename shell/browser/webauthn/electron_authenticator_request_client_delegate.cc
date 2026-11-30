@@ -16,6 +16,7 @@
 #include "base/task/sequenced_task_runner.h"
 #include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/web_contents.h"
+#include "content/public/browser/web_contents_user_data.h"
 #include "device/fido/authenticator_get_assertion_response.h"
 #include "device/fido/fido_authenticator.h"
 #include "device/fido/public/fido_types.h"
@@ -25,6 +26,7 @@
 #include "gin/converter.h"
 #include "gin/data_object_builder.h"
 #include "shell/browser/api/electron_api_session.h"
+#include "shell/browser/electron_browser_context.h"
 #include "shell/browser/javascript_environment.h"
 #include "shell/common/gin_converters/callback_converter.h"
 #include "shell/common/gin_converters/frame_converter.h"
@@ -128,6 +130,27 @@ class UvLockedPinSecurityKeyDiscovery final
 };
 #endif
 
+// Holds a weak pointer to the active request in a WebContents, if any.
+class ActiveRequestHolder
+    : public content::WebContentsUserData<ActiveRequestHolder> {
+ public:
+  ~ActiveRequestHolder() override = default;
+
+  base::WeakPtr<ElectronAuthenticatorRequestClientDelegate>& request() {
+    return request_;
+  }
+
+ private:
+  explicit ActiveRequestHolder(content::WebContents* web_contents)
+      : WebContentsUserData(*web_contents) {}
+  friend class content::WebContentsUserData<ActiveRequestHolder>;
+  WEB_CONTENTS_USER_DATA_KEY_DECL();
+
+  base::WeakPtr<ElectronAuthenticatorRequestClientDelegate> request_;
+};
+
+WEB_CONTENTS_USER_DATA_KEY_IMPL(ActiveRequestHolder);
+
 }  // namespace
 
 #if DCHECK_IS_ON()
@@ -141,10 +164,43 @@ void ElectronAuthenticatorRequestClientDelegate::
 ElectronAuthenticatorRequestClientDelegate::
     ElectronAuthenticatorRequestClientDelegate(
         content::RenderFrameHost* render_frame_host)
-    : render_frame_host_id_(render_frame_host->GetGlobalId()) {}
+    : render_frame_host_id_(render_frame_host->GetGlobalId()),
+      // Windows' own WebAuthn API shows the PIN and touch prompts, and
+      // Chromium does not talk to security keys directly there.
+      use_built_in_dialog_(!BUILDFLAG(IS_WIN) &&
+                           static_cast<ElectronBrowserContext*>(
+                               render_frame_host->GetBrowserContext())
+                               ->webauthn_security_key_ui_enabled()) {}
 
 ElectronAuthenticatorRequestClientDelegate::
     ~ElectronAuthenticatorRequestClientDelegate() = default;
+
+// static
+std::unique_ptr<ElectronAuthenticatorRequestClientDelegate>
+ElectronAuthenticatorRequestClientDelegate::Create(
+    content::RenderFrameHost* render_frame_host) {
+  auto* web_contents =
+      content::WebContents::FromRenderFrameHost(render_frame_host);
+  auto delegate = std::make_unique<ElectronAuthenticatorRequestClientDelegate>(
+      render_frame_host);
+  // The one-request limit exists for the dialog.
+  if (!web_contents || !delegate->use_built_in_dialog_) {
+    return delegate;
+  }
+  // RenderFrameHosts which are not exposed to the user can't create
+  // authenticator request delegate.
+  if (!render_frame_host->IsActive()) {
+    return nullptr;
+  }
+
+  auto& active_request =
+      ActiveRequestHolder::GetOrCreateForWebContents(web_contents)->request();
+  if (active_request) {
+    return nullptr;
+  }
+  active_request = delegate->weak_factory_.GetWeakPtr();
+  return delegate;
+}
 
 void ElectronAuthenticatorRequestClientDelegate::SetRelyingPartyId(
     const std::string& rp_id) {
